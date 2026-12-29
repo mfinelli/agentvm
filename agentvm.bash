@@ -254,6 +254,14 @@ project_musicrename() {
   repo mfinelli/musicrename
 }
 
+project_modctl() {
+  use_standard
+  use buildtools go docker
+  mise_global sqlc@1
+  apt_extra scdoc
+  repo mfinelli/modctl
+}
+
 # Anything unrecognised gets everything.
 project_default() {
   use "${COMPONENTS[@]}"

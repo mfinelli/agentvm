@@ -595,6 +595,80 @@ STUB
   [ "${#REQUIRED_SECRETS[@]}" -eq 0 ]
 }
 
+@test "atuin_configure points at the host from the secret, with a scheme" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=1
+  declare -gA SECRET_DEST=([atuin-host]="")
+  printf 'sh.example.com\n' > "$SECRET_DIR/atuin-host"
+
+  atuin_configure
+
+  log=$(cat "$ATUIN_LOG")
+  [[ $log == *"argv:setup --only --yes --no-import --threads --daemon --sync https://sh.example.com"* ]]
+  [ "${CONSUMED_SECRETS[*]}" = atuin-host ]
+}
+
+@test "atuin_configure keeps a full sync url as it is" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=1
+  declare -gA SECRET_DEST=([atuin-host]="")
+  printf 'http://atuin.example.com:8888\n' > "$SECRET_DIR/atuin-host"
+
+  atuin_configure
+
+  [[ $(cat "$ATUIN_LOG") == *"--sync http://atuin.example.com:8888"* ]]
+}
+
+@test "atuin_configure passes the cloud keyword through unharmed" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=1
+  declare -gA SECRET_DEST=([atuin-host]="")
+  printf 'cloud\n' > "$SECRET_DIR/atuin-host"
+
+  atuin_configure
+
+  # `--sync cloud` is a keyword, not a host: prefixing it would be rejected
+  [[ $(cat "$ATUIN_LOG") == *"--sync cloud"* ]]
+}
+
+@test "atuin_configure sets up threads and the daemon without a server" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=
+  declare -gA SECRET_DEST=([atuin-host]="")
+
+  atuin_configure
+
+  log=$(cat "$ATUIN_LOG")
+  [[ $log == *"argv:setup --only --yes --no-import --threads --daemon"* ]]
+  # a local-only VM has no server to name, so the secret is neither read nor
+  # required
+  [[ $log != *"--sync"* ]]
+  [ "${CONSUMED_SECRETS[*]}" = "" ]
+}
+
+@test "a dry run names the atuin host secret instead of reading it" {
+  set -e
+  # The real script, not a sourced function: `run` is shadowed inside a test,
+  # so only the entry point exercises the dry-run printing.
+  local script="$BATS_TEST_DIRNAME/../agentvm.bash" out s
+  # the preflight runs in a dry run too, so every required secret is present
+  for s in atuin-host atuin-username atuin-key atuin-password; do
+    printf 'secret-%s\n' "$s" > "$SECRET_DIR/$s"
+  done
+
+  out=$(AGENTVM_SECRET_DIR="$SECRET_DIR" AGENTVM_DRY_RUN=1 \
+    "$script" --only atuin 2>&1)
+
+  [[ $out == *"--sync <atuin-host>"* ]]
+  [[ $out == *"+ atuin login -u <atuin-username> --password -"* ]]
+  # a rehearsal reads nothing, so every secret is still there
+  [ "$(find "$SECRET_DIR" -type f | wc -l)" -eq 4 ]
+}
+
 @test "AGENTVM_ATUIN_SYNC defaults on and accepts the false spellings" {
   set -e
   # --list is the cheapest way to run the real script: it resolves the project

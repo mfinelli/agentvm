@@ -122,14 +122,17 @@ jobs:
             exit 1
           fi
           mkdir -p /dev/shm/secrets
-          for s in atuin-username atuin-key atuin-password; do
+          for s in atuin-host atuin-username atuin-key atuin-password; do
             printf 'ci-dummy-%s\n' "$s" > "/dev/shm/secrets/$s"
           done
           chmod 600 /dev/shm/secrets/*
-          # with them present the sign-in is planned, still without running it
+          # with them present the setup and the sign-in are planned, still
+          # without running either
+          env -u AGENTVM_ATUIN_SYNC AGENTVM_DRY_RUN=1 ./agentvm.bash --only atuin |
+            grep -F -- '--sync <atuin-host>'
           env -u AGENTVM_ATUIN_SYNC AGENTVM_DRY_RUN=1 ./agentvm.bash --only atuin |
             grep -F '+ atuin login -u <atuin-username> --password -'
           # and the switch turns it off again, leaving the secrets alone
           AGENTVM_ATUIN_SYNC=0 ./agentvm.bash --only atuin
-          test "$(find /dev/shm/secrets -type f | wc -l)" -eq 3
+          test "$(find /dev/shm/secrets -type f | wc -l)" -eq 4
           rm -rf /dev/shm/secrets

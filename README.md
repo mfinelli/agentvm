@@ -17,8 +17,8 @@ It is meant to be run **once** per VM, immediately after first boot.
   `sudo: ALL=(ALL) NOPASSWD:ALL` through cloud-init)
 - `curl` (`sudo apt install curl`) if you use the one-liner.
 - Network access to GitHub, `omp.sh`, `setup.atuin.sh`, `mise.run`, and Debian
-  mirrors. A sync-enabled VM also needs the atuin sync server (`api.atuin.sh`
-  for Atuin Cloud).
+  mirrors. A sync-enabled VM also needs the server named in its `atuin-host`
+  secret.
 
 ## Quick start
 
@@ -269,7 +269,12 @@ The dotfiles provisions the secrets:
   git-name.asc        # GPG-encrypted
   git-email.asc
   github-token.asc
+  ollama-token.asc
 ```
+
+The atuin secrets are not in that list because they belong to the agent's own
+account: create them yourself (see [atuin](#atuin) for what goes in each), and
+`vm-provision` picks up every `<name>.asc` it finds.
 
 ```bash
 vm-provision omp-agentvm
@@ -318,7 +323,8 @@ declare -A SECRET_DEST=(          # where the file is installed; "" = a value
   [git-email]=""
   [github-token]="$HOME/.config/git/tokens/github.com"
   [ollama-token]=""
-  [atuin-username]=""             # only when ATUIN_SYNC is on
+  [atuin-host]=""                 # only when ATUIN_SYNC is on
+  [atuin-username]=""
   [atuin-key]=""
   [atuin-password]=""
 )
@@ -327,6 +333,7 @@ declare -A SECRET_USERS=(         # which component consumes it
   [git-email]='git'
   [github-token]='git'
   [ollama-token]='omp'
+  [atuin-host]='atuin'
   [atuin-username]='atuin'
   [atuin-key]='atuin'
   [atuin-password]='atuin'
@@ -368,6 +375,7 @@ not required, so a VM with no use for it still provisions:
 
 ```bash
 declare -A SECRET_GATE=(
+  [atuin-host]='ATUIN_SYNC'
   [atuin-username]='ATUIN_SYNC'
   [atuin-key]='ATUIN_SYNC'
   [atuin-password]='ATUIN_SYNC'
@@ -383,7 +391,7 @@ way to see what a provisioned VM will demand:
 
 ```
 $ AGENTVM_PROJECT=agentvm ./agentvm.bash --list | tail -1
-secrets: git-name atuin-username atuin-key ollama-token git-email atuin-password github-token
+secrets: git-name atuin-username atuin-key ollama-token git-email atuin-password atuin-host github-token
 
 $ AGENTVM_ATUIN_SYNC=0 AGENTVM_PROJECT=agentvm ./agentvm.bash --list | tail -1
 secrets: git-name ollama-token git-email github-token
@@ -492,15 +500,35 @@ curl -fsSL https://setup.atuin.sh | sh -s -- --non-interactive
 ```
 
 It installs the binary in `~/.atuin/bin`, appends the shell hooks to
-`~/.bashrc`, and runs `atuin setup --yes --no-import`.
+`~/.bashrc`, and runs `atuin setup --yes --no-import`. What the installer leaves
+unset is then applied from the operator's own choices:
+
+```bash
+atuin setup --only --yes --no-import --threads --daemon --sync "$host"
+```
+
+where `$host` is the value of the `atuin-host` secret.
+
+- **`--only`** changes only what the flags name, so the shell hooks, agent hooks
+  and MCP registration the installer just wrote stay as they are.
+- **`--threads --daemon`** turn on thread capture — agent sessions, what
+  `atuin threads` lists and ctrl-t resumes — and the daemon it needs. They are
+  set with or without sync: threads are local records too, only the upload is
+  missing without an account.
+- **`--sync`** is the account's server. The value is a URL
+  (`https://sh.example.com`) or `cloud`; a bare host is accepted and gets
+  `https://`, which is what someone types.
+- **The search mode comes along** with the daemon (`daemon-fuzzy`), and
+  `enter_accept` is a first-run default, so no other key has to be set.
 
 ### Sync is automatic, from the secrets
 
-Sync is **on by default**. The account comes from a pushed secret, so nothing
-has to be remembered per VM and nothing is typed per run:
+Sync is **on by default**. The server and the account both come from pushed
+secrets, so nothing has to be remembered per VM and nothing is typed per run:
 
 ```
 ~/.local/share/vm-secrets/
+  atuin-host.asc       # the sync server: sh.example.com, https://sh.example.com, or cloud
   atuin-username.asc   # the agent's own account, not yours
   atuin-key.asc        # atuin key --base64, or the mnemonic
   atuin-password.asc
@@ -519,6 +547,11 @@ printf '%s\n' "$password" |
   are world-readable in `/proc/<pid>/cmdline`, so `-p` or `-k` with a literal
   value would leak it to every process on the box. The key may be either the
   base64 form (`atuin key --base64`) or the bip39 mnemonic (`atuin key`).
+- **The host is a secret, not a default.** Cloud is not everyone's server and
+  the address identifies which account's encrypted records the VM will hold, so
+  it comes from the same place as the credentials instead of a constant in this
+  script. It is passed to `--sync` as an argument; that leaks it to `/proc`,
+  which is acceptable for an address and not for the credentials.
 - **The username is not a secret, and not a boundary.** It goes to `-u` because
   atuin has no environment variable for it, and it is public on the server
   anyway: `GET /user/<name>` answers 200/404 without authentication, and
@@ -547,8 +580,10 @@ AGENTVM_ATUIN_SYNC=0 bash -c "$(curl -fsSL https://mfgo.link/agentvm)"
 `0`, `false`, `no` and `off` all turn it off, case-insensitively; `1`, `true`,
 `yes`, `on` and unset keep it on. Anything else aborts with exit 2 rather than
 falling back to "on" — a typo must never sync a VM that was meant to stay local.
-With the switch off the three secrets are not required, so `vm-provision` can
-skip pushing them.
+With the switch off the four secrets are not required, so `vm-provision -n`
+leaves them out (it is the atuin group; `VM_SECRET_SKIP` names individual
+secrets). Threads and the daemon are still configured: they work without a
+server.
 
 Sync is what makes agent history useful away from the VM: commands the agent
 runs, command output, and agent sessions all upload to that account, and
@@ -568,7 +603,7 @@ Both are merges into existing files and are idempotent, so a re-run — or an
 
 Since agent commands land in the same local history, anything the agent runs is
 readable by the agent afterwards; that is the point of the extension, and it is
-why sync stays manual.
+why the account has to be the agent's own.
 
 ### The sync key is on disk in plain text
 
@@ -591,30 +626,30 @@ at: `atuin login` writes it, and `ATUIN_ENCRYPTION_KEY` is how it gets there.
 
 ## What gets installed
 
-| Component    | Contents                                                                                      |
-| ------------ | --------------------------------------------------------------------------------------------- |
-| `base`       | curl wget htop bat python3 python3-pip magic-wormhole imagemagick 7zip libarchive-tools unzip |
-| `editor`     | vim, `EDITOR=vim`                                                                             |
-| `git`        | git, identity from secrets, host-scoped token helper                                          |
-| `bash`       | bash-it in `~/.bashit` (minimal theme, command duration), `~/src`                             |
-| `screen`     | screen, `~/.screenrc` with a status line (see below)                                          |
-| `fonts`      | AdwaitaMono Nerd Font                                                                         |
-| `java`       | openjdk-25-jdk                                                                                |
-| `ghidra`     | Ghidra 12.2 in `~/Downloads`, `GHIDRA_INSTALL_DIR`                                            |
-| `buildtools` | gcc make pkg-config                                                                           |
-| `re`         | binutils binwalk                                                                              |
-| `rust`       | rustup + stable toolchain                                                                     |
-| `dosbox`     | dosbox-x                                                                                      |
-| `mise`       | mise, then `~/.local/bin` on PATH                                                             |
-| `go`         | `mise use -g go@1.27`, `~/go/bin` on PATH for `go install`                                    |
-| `node`       | `mise use -g node@lts pnpm@12`                                                                |
-| `docker`     | docker.io docker-cli docker-compose, daemon enabled, user in the `docker` group               |
-| `omp`        | oh-my-pi, `~/agentvm` PATH entry, Ollama Cloud token, appearance settings                     |
-| `atuin`      | atuin in `~/.atuin/bin`, shell hooks, omp extension and `atuin mcp` server, sync unconfigured |
-| `ntfy`       | omp-ntfy plugin, its config file, and the same values in `~/.bashrc`                          |
-| `rea`        | `npx rea-agents setup`                                                                        |
-| `agentvm`    | checkout at `~/.agentvm`, symlinked to `~/.local/bin/agentvm`                                 |
-| `repos`      | full clones of `repo` declarations in `~/src`                                                 |
+| Component    | Contents                                                                                                       |
+| ------------ | -------------------------------------------------------------------------------------------------------------- |
+| `base`       | curl wget htop bat python3 python3-pip magic-wormhole imagemagick 7zip libarchive-tools unzip                  |
+| `editor`     | vim, `EDITOR=vim`                                                                                              |
+| `git`        | git, identity from secrets, host-scoped token helper                                                           |
+| `bash`       | bash-it in `~/.bashit` (minimal theme, command duration), `~/src`                                              |
+| `screen`     | screen, `~/.screenrc` with a status line (see below)                                                           |
+| `fonts`      | AdwaitaMono Nerd Font                                                                                          |
+| `java`       | openjdk-25-jdk                                                                                                 |
+| `ghidra`     | Ghidra 12.2 in `~/Downloads`, `GHIDRA_INSTALL_DIR`                                                             |
+| `buildtools` | gcc make pkg-config                                                                                            |
+| `re`         | binutils binwalk                                                                                               |
+| `rust`       | rustup + stable toolchain                                                                                      |
+| `dosbox`     | dosbox-x                                                                                                       |
+| `mise`       | mise, then `~/.local/bin` on PATH                                                                              |
+| `go`         | `mise use -g go@1.27`, `~/go/bin` on PATH for `go install`                                                     |
+| `node`       | `mise use -g node@lts pnpm@12`                                                                                 |
+| `docker`     | docker.io docker-cli docker-compose, daemon enabled, user in the `docker` group                                |
+| `omp`        | oh-my-pi, `~/agentvm` PATH entry, Ollama Cloud token, appearance settings                                      |
+| `atuin`      | atuin in `~/.atuin/bin`, shell hooks, omp extension and `atuin mcp` server, threads and daemon, sync signed in |
+| `ntfy`       | omp-ntfy plugin, its config file, and the same values in `~/.bashrc`                                           |
+| `rea`        | `npx rea-agents setup`                                                                                         |
+| `agentvm`    | checkout at `~/.agentvm`, symlinked to `~/.local/bin/agentvm`                                                  |
+| `repos`      | full clones of `repo` declarations in `~/src`                                                                  |
 
 `~/.bashrc` lines are appended idempotently: re-running the script does not
 duplicate them. `~/.screenrc` is written whole, and only when its content
@@ -734,9 +769,10 @@ Three things about the suite are deliberate and easy to break:
 - `ntfy` defaults to `http://192.168.123.1:8081`, the libvirt NAT gateway. Set
   `AGENTVM_NTFY_SERVER` and/or `AGENTVM_NTFY_TOPIC` for a different network or
   topic.
-- atuin sync is on by default, so `vm-provision` must push `atuin-username`,
-  `atuin-key` and `atuin-password` for every VM. Set `AGENTVM_ATUIN_SYNC=0` for
-  a VM that should stay local-only; it then needs none of the three.
+- atuin sync is on by default, so `vm-provision` must push `atuin-host`,
+  `atuin-username`, `atuin-key` and `atuin-password` for every VM. Set
+  `AGENTVM_ATUIN_SYNC=0` for a VM that should stay local-only; it then needs
+  none of the four.
 - `vm-provision`, `vm-new` and the rest of the VM lifecycle live in my
   [dotfiles](https://github.com/mfinelli/dotfiles) repo.
 

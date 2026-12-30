@@ -165,8 +165,11 @@ declare -A SECRET_DEST=(
   # path, so the credential helper can be scoped to exactly that host.
   ["github-token"]="$HOME/.config/git/tokens/github.com"
   ["ollama-token"]=""
-  # The agent's own atuin account. All three are values: atuin reads them from
-  # stdin and the environment, so none has to exist as a file in the guest.
+  # The agent's own atuin account, and the sync server it lives on. All four
+  # are values: atuin reads them from stdin and the environment, and writes the
+  # address into ~/.atuin/config.toml itself, so none has to exist as a file in
+  # the guest.
+  ["atuin-host"]=""
   ["atuin-username"]=""
   ["atuin-key"]=""
   ["atuin-password"]=""
@@ -177,6 +180,7 @@ declare -A SECRET_USERS=(
   ["git-email"]='git'
   ["github-token"]='git'
   ["ollama-token"]='omp'
+  ["atuin-host"]='atuin'
   ["atuin-username"]='atuin'
   ["atuin-key"]='atuin'
   ["atuin-password"]='atuin'
@@ -187,6 +191,7 @@ declare -A SECRET_USERS=(
 # preflight does not fail on a VM that legitimately has no use for it. A secret
 # with no gate is always required once its component is selected.
 declare -A SECRET_GATE=(
+  ["atuin-host"]='ATUIN_SYNC'
   ["atuin-username"]='ATUIN_SYNC'
   ["atuin-key"]='ATUIN_SYNC'
   ["atuin-password"]='ATUIN_SYNC'
@@ -679,7 +684,41 @@ component_atuin() {
   command -v curl > /dev/null || apt_install curl
   run_sh 'curl -fsSL https://setup.atuin.sh | sh -s -- --non-interactive'
   path_add "$HOME/.atuin/bin"
+  atuin_configure
   atuin_sync
+}
+
+# Reproduce the settings from the operator's own machine: the daemon, thread
+# capture, and the address of the sync server. `atuin setup --only` is what
+# makes this a settings change rather than a second run of the whole setup: it
+# touches nothing the flags do not name, so the installer's shell hooks, agent
+# hooks and MCP registration stay as they are.
+#
+# `--threads` is what records agent sessions -- the thing `atuin threads` and
+# ctrl-t resume work on -- and it needs the daemon, so the two go together.
+# They are configured even with ATUIN_SYNC off: local threads still work, only
+# the account is missing.
+#
+# The address is a secret for the same reason the account is: it names the
+# server that holds the account's records, and it differs per operator. A bare
+# host is what someone types, so add a scheme when the value has none; atuin
+# rejects an address without one rather than guessing.
+atuin_configure() {
+  local host
+  if [[ -z $ATUIN_SYNC ]]; then
+    run atuin setup --only --yes --no-import --threads --daemon
+    return 0
+  fi
+  secret_value atuin-host host
+  # A rehearsal names the secret instead of a value: `secret_value` reads
+  # nothing in a dry run, so the printed command has to say what it would read.
+  # Otherwise complete a bare host with https; `cloud` is a keyword of its own.
+  if ((DRY_RUN)); then
+    host='<atuin-host>'
+  elif [[ $host != *://* && $host != cloud ]]; then
+    host="https://$host"
+  fi
+  run atuin setup --only --yes --no-import --threads --daemon --sync "$host"
 }
 
 # Sign in to the VM's own atuin account, unless ATUIN_SYNC was switched off.
@@ -689,9 +728,9 @@ component_atuin() {
 # argument (arguments are world-readable in /proc/<pid>/cmdline). The key may be
 # either the base64 form or the bip39 mnemonic; atuin accepts both.
 #
-# The installer ran `atuin setup --yes` first. That leaves sync off because
-# nobody signed in, and it does not record "the operator chose off", so this
-# login turns syncing on with the default mode (full) and frequency (5m).
+# `atuin_configure` set the server address before this runs. The sign-in turns
+# syncing on with the default mode (full) and frequency (5m); the installer's
+# own `atuin setup --yes` left it off because nobody had signed in.
 #
 # Nothing here is optional for a sync-enabled VM: a login that fails must fail
 # the run, because the alternative is a VM that looks provisioned and silently
@@ -716,7 +755,7 @@ atuin_sync() {
   # does not must not come out looking provisioned.
   if ! printf '%s\n' "$password" |
     ATUIN_ENCRYPTION_KEY="$key" atuin login -u "$username" --password -; then
-    echo "atuin login failed for $username; check atuin-username, atuin-key and atuin-password" >&2
+    echo "atuin login failed for $username; check atuin-host, atuin-username, atuin-key and atuin-password" >&2
     exit 1
   fi
   unset username password key

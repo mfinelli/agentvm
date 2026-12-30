@@ -16,7 +16,9 @@ It is meant to be run **once** per VM, immediately after first boot.
 - A user with passwordless `sudo`. (`vm-new` provisions
   `sudo: ALL=(ALL) NOPASSWD:ALL` through cloud-init)
 - `curl` (`sudo apt install curl`) if you use the one-liner.
-- Network access to GitHub, `omp.sh`, `mise.run`, and Debian mirrors.
+- Network access to GitHub, `omp.sh`, `setup.atuin.sh`, `mise.run`, and Debian
+  mirrors. A sync-enabled VM also needs the atuin sync server (`api.atuin.sh`
+  for Atuin Cloud).
 
 ## Quick start
 
@@ -62,7 +64,7 @@ A project is a function that declares what it wants but doesn't install anything
 itself. Most projects start from the shared baseline and add to it:
 
 ```bash
-use_standard      # base editor git bash screen fonts mise omp ntfy agentvm
+use_standard      # base editor git bash screen fonts mise omp atuin ntfy agentvm
 
 project_opentower() {
   use_standard
@@ -145,7 +147,7 @@ and **its order is the execution order**:
 
 ```
 base editor git bash screen fonts java ghidra buildtools re rust dosbox \
-  mise go node docker omp ntfy rea agentvm repos
+  mise go node docker omp atuin ntfy rea agentvm repos
 ```
 
 Declaring a dependency doesn't reorder anything; it only widens what a project
@@ -246,6 +248,7 @@ dosbox
 mise
   node (dependency)
 omp
+atuin
 ntfy
 rea
 extra packages: libasound2-dev
@@ -315,12 +318,18 @@ declare -A SECRET_DEST=(          # where the file is installed; "" = a value
   [git-email]=""
   [github-token]="$HOME/.config/git/tokens/github.com"
   [ollama-token]=""
+  [atuin-username]=""             # only when ATUIN_SYNC is on
+  [atuin-key]=""
+  [atuin-password]=""
 )
 declare -A SECRET_USERS=(         # which component consumes it
   [git-name]='git'
   [git-email]='git'
   [github-token]='git'
   [ollama-token]='omp'
+  [atuin-username]='atuin'
+  [atuin-key]='atuin'
+  [atuin-password]='atuin'
 )
 ```
 
@@ -350,6 +359,35 @@ flowchart LR
   works.
 - **`--list` and dry run don't consume or delete.** Both still run the preflight
   check, so a missing secret is reported in dry run too.
+
+### Optional secrets
+
+A secret can belong to a feature that the operator may want off. `SECRET_GATE`
+names the variable that switches the feature on; while it is empty the secret is
+not required, so a VM with no use for it still provisions:
+
+```bash
+declare -A SECRET_GATE=(
+  [atuin-username]='ATUIN_SYNC'
+  [atuin-key]='ATUIN_SYNC'
+  [atuin-password]='ATUIN_SYNC'
+)
+```
+
+The gate is the _switch_, not the account: keeping the account name in a secret
+is what makes sync automatic, and a separate switch keeps the one-off exception
+cheap. A secret with no gate is always required once its component is selected.
+
+`--list` shows a gated secret only when its switch is on, which is the quickest
+way to see what a provisioned VM will demand:
+
+```
+$ AGENTVM_PROJECT=agentvm ./agentvm.bash --list | tail -1
+secrets: git-name atuin-username atuin-key ollama-token git-email atuin-password github-token
+
+$ AGENTVM_ATUIN_SYNC=0 AGENTVM_PROJECT=agentvm ./agentvm.bash --list | tail -1
+secrets: git-name ollama-token git-email github-token
+```
 
 ## Git authentication
 
@@ -444,6 +482,113 @@ argument — an argument is visible in `/proc/<pid>/cmdline` to every user on th
 machine. Verify the result with `omp token ollama-cloud`, which prints the key
 that was actually stored.
 
+## atuin
+
+Shell history with optional end-to-end encrypted sync. `component_atuin` runs
+the upstream installer, non-interactively:
+
+```bash
+curl -fsSL https://setup.atuin.sh | sh -s -- --non-interactive
+```
+
+It installs the binary in `~/.atuin/bin`, appends the shell hooks to
+`~/.bashrc`, and runs `atuin setup --yes --no-import`.
+
+### Sync is automatic, from the secrets
+
+Sync is **on by default**. The account comes from a pushed secret, so nothing
+has to be remembered per VM and nothing is typed per run:
+
+```
+~/.local/share/vm-secrets/
+  atuin-username.asc   # the agent's own account, not yours
+  atuin-key.asc        # atuin key --base64, or the mnemonic
+  atuin-password.asc
+```
+
+`component_atuin` signs in non-interactively, and the run fails if that sign-in
+fails:
+
+```bash
+printf '%s\n' "$password" |
+  ATUIN_ENCRYPTION_KEY="$key" atuin login -u "$username" --password -
+```
+
+- **The password and key are never arguments.** The password arrives on stdin
+  via `--password -`, and the key arrives in `ATUIN_ENCRYPTION_KEY`. Arguments
+  are world-readable in `/proc/<pid>/cmdline`, so `-p` or `-k` with a literal
+  value would leak it to every process on the box. The key may be either the
+  base64 form (`atuin key --base64`) or the bip39 mnemonic (`atuin key`).
+- **The username is not a secret, and not a boundary.** It goes to `-u` because
+  atuin has no environment variable for it, and it is public on the server
+  anyway: `GET /user/<name>` answers 200/404 without authentication, and
+  `POST /login` distinguishes "user not found" from "password is not correct".
+  Guessing resistance comes from the password and the sync key, not the name.
+- **`atuin setup --yes` leaves sync off** because nobody signed in. It does not
+  record "the operator chose off", so the login that follows turns syncing on at
+  the default mode (`full`) and frequency (`5m`). Verify with `atuin status`.
+- **Use a separate account, not your own.** Atuin's encryption key is per
+  account, and `~/.atuin/data/key` holds it in the clear (`0600`). Logging this
+  VM into your account would decrypt every record the account has synced — every
+  machine's history, not just this VM's. A dedicated account keeps the blast
+  radius to the VM.
+- **Set it up on a machine you control, once.** Create the account, then take
+  the key from `atuin key --base64` on that machine.
+
+#### Turning it off for one VM
+
+The rare local-only VM sets a switch; the component still installs atuin and its
+shell hooks, only the sign-in is skipped:
+
+```bash
+AGENTVM_ATUIN_SYNC=0 bash -c "$(curl -fsSL https://mfgo.link/agentvm)"
+```
+
+`0`, `false`, `no` and `off` all turn it off, case-insensitively; `1`, `true`,
+`yes`, `on` and unset keep it on. Anything else aborts with exit 2 rather than
+falling back to "on" — a typo must never sync a VM that was meant to stay local.
+With the switch off the three secrets are not required, so `vm-provision` can
+skip pushing them.
+
+Sync is what makes agent history useful away from the VM: commands the agent
+runs, command output, and agent sessions all upload to that account, and
+`atuin mcp` on another machine can search them.
+
+The component runs **after** `omp` for a reason: the installer looks for coding
+agents in `PATH`, and finding `omp` it writes two things into `~/.omp/agent`:
+
+- `extensions/atuin.ts`, which records commands run by the agent in atuin
+  history with the `omp` author;
+- `mcp.json`, registering `atuin mcp` so the agent can search shell history,
+  captured command output and agent sessions.
+
+Both are merges into existing files and are idempotent, so a re-run — or an
+`--only atuin` on a VM that already has `omp` — keeps everything else in place.
+`rea` writes the same `mcp.json` later and preserves the `atuin` entry.
+
+Since agent commands land in the same local history, anything the agent runs is
+readable by the agent afterwards; that is the point of the extension, and it is
+why sync stays manual.
+
+### The sync key is on disk in plain text
+
+Both values sync uses are stored unencrypted and readable by the VM user — and
+therefore by the agent, which has sudo:
+
+| File                    | Contents                                                                                                             | Mode   |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------- | ------ |
+| `~/.atuin/data/key`     | base64 of the 32-byte key; `atuin key --base64` prints it verbatim, `atuin key` renders the same bytes as a mnemonic | `0600` |
+| `~/.atuin/data/meta.db` | SQLite `meta` table; its `session` row holds the sync session token                                                  | `0600` |
+
+The password is not stored — login leaves the session token behind — but the key
+file alone decrypts every synced record. That is exactly why sync is opt-in and
+why the account has to be a dedicated one: the agent, which has `sudo` and runs
+as this same user, can read both files, so whatever the account can decrypt, the
+agent can decrypt too. There is no separate file-secret path to install the key
+at: `atuin login` writes it, and `ATUIN_ENCRYPTION_KEY` is how it gets there.
+
+`key_path` (or `data_dir`) in `~/.atuin/config.toml` moves the key.
+
 ## What gets installed
 
 | Component    | Contents                                                                                      |
@@ -465,6 +610,7 @@ that was actually stored.
 | `node`       | `mise use -g node@lts pnpm@12`                                                                |
 | `docker`     | docker.io docker-cli docker-compose, daemon enabled, user in the `docker` group               |
 | `omp`        | oh-my-pi, `~/agentvm` PATH entry, Ollama Cloud token, appearance settings                     |
+| `atuin`      | atuin in `~/.atuin/bin`, shell hooks, omp extension and `atuin mcp` server, sync unconfigured |
 | `ntfy`       | omp-ntfy plugin, its config file, and the same values in `~/.bashrc`                          |
 | `rea`        | `npx rea-agents setup`                                                                        |
 | `agentvm`    | checkout at `~/.agentvm`, symlinked to `~/.local/bin/agentvm`                                 |
@@ -588,6 +734,9 @@ Three things about the suite are deliberate and easy to break:
 - `ntfy` defaults to `http://192.168.123.1:8081`, the libvirt NAT gateway. Set
   `AGENTVM_NTFY_SERVER` and/or `AGENTVM_NTFY_TOPIC` for a different network or
   topic.
+- atuin sync is on by default, so `vm-provision` must push `atuin-username`,
+  `atuin-key` and `atuin-password` for every VM. Set `AGENTVM_ATUIN_SYNC=0` for
+  a VM that should stay local-only; it then needs none of the three.
 - `vm-provision`, `vm-new` and the rest of the VM lifecycle live in my
   [dotfiles](https://github.com/mfinelli/dotfiles) repo.
 

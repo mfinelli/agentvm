@@ -42,7 +42,7 @@ setup() {
   # These are mutated by the sourced functions under test.
   declare -gA KNOWN=() WANTED=() DECLARED=()
   declare -gA DEPENDS=()
-  declare -gA SECRET_DEST=() SECRET_USERS=()
+  declare -gA SECRET_DEST=() SECRET_USERS=() SECRET_GATE=()
   declare -ga COMPONENTS=() REQUIRED_SECRETS=() CONSUMED_SECRETS=()
   declare -ga EXTRA_PKGS=() NPM_GLOBAL=() MISE_GLOBAL=() REPOS=()
 
@@ -500,6 +500,121 @@ STUB
   component_ntfy
   # install_config compares first, so a re-run must not rewrite the file
   [ "$(stat -c '%i %Y' "$cfg")" = "$before" ]
+}
+
+# ---------------------------------------------------------------- atuin sync
+
+# atuin_sync's only external step is `atuin login`, so the binary is stubbed.
+# It records its arguments and the password it read from stdin, and echoes the
+# encryption key it was given, which is how the tests check that neither value
+# reaches argv.
+stub_atuin() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/atuin" << 'STUB'
+#!/usr/bin/env bash
+{
+  printf 'argv:%s\n' "$*"
+  printf 'stdin:%s\n' "$(cat)"
+  printf 'key:%s\n' "${ATUIN_ENCRYPTION_KEY:-}"
+} >> "$ATUIN_LOG"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/atuin"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  export ATUIN_LOG="$BATS_TEST_TMPDIR/atuin.log"
+  : > "$ATUIN_LOG"
+}
+
+@test "atuin_sync does nothing when the switch is off" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=
+  declare -gA SECRET_DEST=([atuin-username]="" [atuin-password]="" [atuin-key]="")
+  atuin_sync
+  # no login attempted, and no secret consumed -- so a local-only VM does not
+  # even need the files, and re-running it later cannot have eaten them
+  [ ! -s "$ATUIN_LOG" ]
+  [ "${CONSUMED_SECRETS[*]}" = "" ]
+}
+
+@test "atuin_sync keeps the password and key out of argv" {
+  set -e
+  stub_atuin
+  ATUIN_SYNC=1
+  declare -gA SECRET_DEST=([atuin-username]="" [atuin-password]="" [atuin-key]="")
+  printf 'agent-vm\n' > "$SECRET_DIR/atuin-username"
+  printf 'hunter2\n' > "$SECRET_DIR/atuin-password"
+  printf 'word-word-word\n' > "$SECRET_DIR/atuin-key"
+
+  atuin_sync
+
+  log=$(cat "$ATUIN_LOG")
+  [[ $log == *"argv:login -u agent-vm --password -"* ]]
+  [[ $log == *"stdin:hunter2"* ]]
+  [[ $log == *"key:word-word-word"* ]]
+  # The username is public (the server exposes a 200/404 lookup for it), so it
+  # may be an argument. The other two may not: an argument is visible in
+  # /proc/<pid>/cmdline to every user on the box.
+  run ! grep -q 'argv:.*hunter2' "$ATUIN_LOG"
+  run ! grep -q 'argv:.*word-word-word' "$ATUIN_LOG"
+  [ "${CONSUMED_SECRETS[*]}" = "atuin-username atuin-key atuin-password" ]
+}
+
+@test "atuin_sync fails the run when the login fails" {
+  set -e
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/atuin" << 'STUB'
+#!/usr/bin/env bash
+cat > /dev/null
+exit 1
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/atuin"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  ATUIN_SYNC=1
+  declare -gA SECRET_DEST=([atuin-username]="" [atuin-password]="" [atuin-key]="")
+  printf 'agent-vm\n' > "$SECRET_DIR/atuin-username"
+  printf 'pw\n' > "$SECRET_DIR/atuin-password"
+  printf 'key\n' > "$SECRET_DIR/atuin-key"
+
+  run atuin_sync
+  [ "$status" -ne 0 ]
+}
+
+@test "a gated secret is required until its switch is turned off" {
+  set -e
+  declare -gA SECRET_USERS=([atuin-password]='atuin')
+  declare -gA SECRET_GATE=([atuin-password]='ATUIN_SYNC')
+  declare -gA WANTED=([atuin]=1)
+  # on by default: the preflight demands the secret
+  ATUIN_SYNC=1
+  resolve_secrets
+  [ "${REQUIRED_SECRETS[*]}" = atuin-password ]
+
+  REQUIRED_SECRETS=()
+  ATUIN_SYNC=
+  resolve_secrets
+  [ "${#REQUIRED_SECRETS[@]}" -eq 0 ]
+}
+
+@test "AGENTVM_ATUIN_SYNC defaults on and accepts the false spellings" {
+  set -e
+  # --list is the cheapest way to run the real script: it resolves the project
+  # and the secrets, then exits without installing or consuming anything.
+  local script="$BATS_TEST_DIRNAME/../agentvm.bash" out
+
+  for value in '' 1 yes true on YES On; do
+    out=$(AGENTVM_PROJECT=agentvm AGENTVM_ATUIN_SYNC="$value" "$script" --list)
+    [[ $out == *"atuin-username"* ]]
+  done
+  for value in 0 no false off NO False OFF; do
+    out=$(AGENTVM_PROJECT=agentvm AGENTVM_ATUIN_SYNC="$value" "$script" --list)
+    [[ $out != *"atuin-"* ]]
+    # the component still gets applied: only the sign-in is skipped
+    [[ $out == *$'\natuin\n'* ]]
+  done
+  # A typo must not silently mean "sync anyway".
+  run env AGENTVM_PROJECT=agentvm AGENTVM_ATUIN_SYNC=of "$script" --list
+  [ "$status" -eq 2 ]
+  [[ $output == *"AGENTVM_ATUIN_SYNC must be"* ]]
 }
 
 @test "AGENTVM_NTFY_TOPIC and _SERVER override the defaults" {

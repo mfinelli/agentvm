@@ -79,6 +79,30 @@ OMP_MODEL=${AGENTVM_OMP_MODEL:-ollama-cloud/deepseek-v4.1-flash}
 NTFY_SERVER=${AGENTVM_NTFY_SERVER:-http://192.168.123.1:8081}
 NTFY_TOPIC=${AGENTVM_NTFY_TOPIC:-omp}
 
+# Whether this VM syncs its atuin history, applied by component_atuin. On by
+# default, because remembering to set an account on every provision is exactly
+# the kind of thing that gets forgotten; the account itself comes from the three
+# atuin secrets, so nothing has to be typed per run. AGENTVM_ATUIN_SYNC=0 (or
+# false/no/off) turns it off for the rare VM that should stay local-only.
+#
+# The account must be the agent's own, not the operator's: the sync key is per
+# account, and whoever reads the key reads every record that account synced.
+#
+# A value that is none of these aborts instead of falling back to "on" -- a typo
+# there would sync a VM the operator meant to keep local, which is the one
+# direction this switch must never guess.
+ATUIN_SYNC=1
+if [[ -n ${AGENTVM_ATUIN_SYNC:-} ]]; then
+  case ${AGENTVM_ATUIN_SYNC,,} in
+    1 | [yY]es | [tT]rue | [oO]n) ;;
+    0 | [fF]alse | [nN]o | [oO]ff) ATUIN_SYNC= ;;
+    *)
+      echo "AGENTVM_ATUIN_SYNC must be 1/0 (got: $AGENTVM_ATUIN_SYNC)" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 COMPONENTS=(
   base
   editor
@@ -97,6 +121,7 @@ COMPONENTS=(
   node
   docker
   omp
+  atuin
   ntfy
   rea
   agentvm
@@ -140,6 +165,11 @@ declare -A SECRET_DEST=(
   # path, so the credential helper can be scoped to exactly that host.
   ["github-token"]="$HOME/.config/git/tokens/github.com"
   ["ollama-token"]=""
+  # The agent's own atuin account. All three are values: atuin reads them from
+  # stdin and the environment, so none has to exist as a file in the guest.
+  ["atuin-username"]=""
+  ["atuin-key"]=""
+  ["atuin-password"]=""
 )
 
 declare -A SECRET_USERS=(
@@ -147,6 +177,19 @@ declare -A SECRET_USERS=(
   ["git-email"]='git'
   ["github-token"]='git'
   ["ollama-token"]='omp'
+  ["atuin-username"]='atuin'
+  ["atuin-key"]='atuin'
+  ["atuin-password"]='atuin'
+)
+
+# Secrets whose feature is optional. A SECRET_GATE entry names the variable that
+# switches the feature on: while it is empty the secret is not required, so the
+# preflight does not fail on a VM that legitimately has no use for it. A secret
+# with no gate is always required once its component is selected.
+declare -A SECRET_GATE=(
+  ["atuin-username"]='ATUIN_SYNC'
+  ["atuin-key"]='ATUIN_SYNC'
+  ["atuin-password"]='ATUIN_SYNC'
 )
 
 REQUIRED_SECRETS=()
@@ -197,6 +240,12 @@ for s in "${!SECRET_DEST[@]}"; do
     exit 2
   fi
 done
+for s in "${!SECRET_GATE[@]}"; do
+  if [[ -z ${SECRET_USERS[$s]+set} ]]; then
+    echo "secret $s has a gate but no consumer in SECRET_USERS" >&2
+    exit 2
+  fi
+done
 for s in "${!SECRET_USERS[@]}"; do
   if [[ -z ${SECRET_DEST[$s]+set} ]]; then
     echo "secret $s is used but has no SECRET_DEST entry" >&2
@@ -221,7 +270,7 @@ done
 
 # The baseline every VM gets.
 use_standard() {
-  use base editor git bash screen fonts mise omp ntfy agentvm
+  use base editor git bash screen fonts mise omp atuin ntfy agentvm
 }
 
 project_agentvm() {
@@ -258,7 +307,7 @@ project_modctl() {
   use_standard
   use buildtools go docker
   mise_global sqlc@1
-  apt_extra scdoc
+  apt_extra scdoc sqlite3
   repo mfinelli/modctl
 }
 
@@ -293,6 +342,7 @@ component it selects.
 
 Environment:
   AGENTVM_PROJECT     override hostname detection
+  AGENTVM_ATUIN_SYNC  set 0 to keep atuin history on this VM only
   AGENTVM_SECRET_DIR  directory vm-provision pushed secrets to
   AGENTVM_DIR         checkout location (default: ~/.agentvm)
   AGENTVM_LINK        symlink to the script (default: ~/.local/bin/agentvm)
@@ -436,8 +486,15 @@ repo() {
 # Fill REQUIRED_SECRETS from the components that are actually selected. Called
 # after the project function has run, before anything is installed.
 resolve_secrets() {
-  local s users c
+  local s users c gate
   for s in "${!SECRET_USERS[@]}"; do
+    # A gated secret belongs to a feature that its switch can turn off; then,
+    # and only then, its absence is not an error. `gate` itself is expanded
+    # indirectly, so it is only looked at when the entry named one.
+    gate=${SECRET_GATE[$s]:-}
+    if [[ -n $gate ]] && [[ -z ${!gate:-} ]]; then
+      continue
+    fi
     # shellcheck disable=SC2086 # SECRET_USERS holds a space separated list
     for users in ${SECRET_USERS[$s]}; do
       if [[ -n ${WANTED[$users]:-} ]]; then
@@ -594,6 +651,75 @@ component_bash() {
   # last, so every setting above is in scope when bash-it loads
   # shellcheck disable=SC2016 # literal text for ~/.bashrc, expanded at login
   bashrc_add 'source "${BASH_IT?}/bash_it.sh"'
+}
+
+# Atuin: shell history, synced to the agent's own account by default.
+#
+# The upstream installer is used as-is. `--non-interactive` matters even when
+# this runs in a terminal (it usually does): without it the installer asks
+# whether to import history and whether to register or log in to a sync
+# account, either of which would stall a provisioned run. With it, the
+# installer runs `atuin setup --yes --no-import`: no import, and no sign-in.
+# `atuin_sync` below does the sign-in from the pushed secrets, so a VM syncs
+# without anyone having to remember an account or a key.
+#
+# The installer appends its own `~/.bashrc` lines (grep-guarded, so a re-run
+# does not duplicate them) after bash-it's `source`, because `bash` runs
+# earlier in COMPONENTS.
+#
+# It runs after `omp` on purpose. The installer looks for coding agents in
+# PATH and, finding omp, hooks its commands into atuin and registers the
+# `atuin mcp` server in ~/.omp/agent/mcp.json. That gives the agent search over
+# shell history, command output and agent sessions. Running before `omp` (or on
+# a VM without it) installs only the shell hooks. Both writes are idempotent
+# and merge into whatever is already there, so a re-run is safe -- including
+# after `rea`, whose MCP registration preserves the servers it finds.
+component_atuin() {
+  # `--only atuin` on a VM that never ran `base` still needs the downloader.
+  command -v curl > /dev/null || apt_install curl
+  run_sh 'curl -fsSL https://setup.atuin.sh | sh -s -- --non-interactive'
+  path_add "$HOME/.atuin/bin"
+  atuin_sync
+}
+
+# Sign in to the VM's own atuin account, unless ATUIN_SYNC was switched off.
+#
+# `atuin login` is fully scriptable: `--password -` reads the password from
+# stdin, and ATUIN_ENCRYPTION_KEY supplies the key, so neither becomes an
+# argument (arguments are world-readable in /proc/<pid>/cmdline). The key may be
+# either the base64 form or the bip39 mnemonic; atuin accepts both.
+#
+# The installer ran `atuin setup --yes` first. That leaves sync off because
+# nobody signed in, and it does not record "the operator chose off", so this
+# login turns syncing on with the default mode (full) and frequency (5m).
+#
+# Nothing here is optional for a sync-enabled VM: a login that fails must fail
+# the run, because the alternative is a VM that looks provisioned and silently
+# keeps its history to itself.
+atuin_sync() {
+  if [[ -z $ATUIN_SYNC ]]; then
+    return 0
+  fi
+  local username password key
+  secret_value atuin-username username
+  secret_value atuin-key key
+  secret_value atuin-password password
+  # A rehearsal names the secret instead of a value: `secret_value` reads
+  # nothing in a dry run, so there is no value to print, and the point is what
+  # the login reads rather than what it happens to contain.
+  if ((DRY_RUN)); then
+    log "+ atuin login -u <atuin-username> --password -"
+    return 0
+  fi
+  log "+ atuin login -u $username --password -"
+  # `set -e` would abort here anyway; say why. A VM that was meant to sync and
+  # does not must not come out looking provisioned.
+  if ! printf '%s\n' "$password" |
+    ATUIN_ENCRYPTION_KEY="$key" atuin login -u "$username" --password -; then
+    echo "atuin login failed for $username; check atuin-username, atuin-key and atuin-password" >&2
+    exit 1
+  fi
+  unset username password key
 }
 
 component_screen() {

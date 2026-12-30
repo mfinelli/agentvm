@@ -54,6 +54,10 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       AGENTVM_PROJECT: default
+      # Sync is on by default and there is no atuin account here to sign in to,
+      # so this run exercises the local-only variant. The sync path gets its own
+      # step below, as a dry run.
+      AGENTVM_ATUIN_SYNC: "0"
     steps:
       - run: apt-get update
       - run: apt-get install -y sudo ca-certificates
@@ -81,6 +85,7 @@ jobs:
         run: |
           set -eux
           ~/.local/bin/omp --version
+          ~/.atuin/bin/atuin --version
           ~/.local/bin/mise --version
           ~/.local/share/mise/shims/node --version
           ~/.local/share/mise/shims/pnpm --version
@@ -93,7 +98,38 @@ jobs:
           test "$(git -C ~/.agentvm rev-parse --is-shallow-repository)" = false
           grep -q 'termcapinfo \* so=' ~/.screenrc
           grep -q 'BASH_IT' ~/.bashrc
+          grep -q 'atuin init bash' ~/.bashrc
+          # atuin runs after omp, so the installer must have found it: the
+          # extension records agent commands, mcp.json exposes `atuin mcp`.
+          test -f ~/.omp/agent/extensions/atuin.ts
+          python3 -c 'import json,os; s=json.load(open(os.path.expanduser("~/.omp/agent/mcp.json")))["mcpServers"]; assert "atuin" in s, s'
           if [ -d /dev/shm/secrets ]; then
             echo "unconsumed secrets: $(ls /dev/shm/secrets)" >&2
             exit 1
           fi
+
+      # The run above was the local-only variant, with the switch off. This
+      # exercises the default: the three atuin secrets are required, and a
+      # sign-in is planned from them. The login itself cannot run here -- it
+      # needs a real account, and a failing one is supposed to fail the run --
+      # so it is rehearsed.
+      - name: Atuin sync is on by default and reads the account from a secret
+        run: |
+          set -euxo pipefail
+          # on by default, secrets absent: the preflight must refuse
+          if env -u AGENTVM_ATUIN_SYNC ./agentvm.bash --only atuin; then
+            echo "expected the preflight to demand the atuin secrets" >&2
+            exit 1
+          fi
+          mkdir -p /dev/shm/secrets
+          for s in atuin-username atuin-key atuin-password; do
+            printf 'ci-dummy-%s\n' "$s" > "/dev/shm/secrets/$s"
+          done
+          chmod 600 /dev/shm/secrets/*
+          # with them present the sign-in is planned, still without running it
+          env -u AGENTVM_ATUIN_SYNC AGENTVM_DRY_RUN=1 ./agentvm.bash --only atuin |
+            grep -F '+ atuin login -u <atuin-username> --password -'
+          # and the switch turns it off again, leaving the secrets alone
+          AGENTVM_ATUIN_SYNC=0 ./agentvm.bash --only atuin
+          test "$(find /dev/shm/secrets -type f | wc -l)" -eq 3
+          rm -rf /dev/shm/secrets
